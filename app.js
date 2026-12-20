@@ -1,655 +1,749 @@
 'use strict';
 
 // ─────────────────────────────────────────────────────────────────
-//  CONFIGURATION
+//  CONFIG & CONSTANTS
 // ─────────────────────────────────────────────────────────────────
-const CONFIG = {
-  BACKEND_URL:   'https://curio-backend-yxm1.onrender.com',
-  CARDS_TO_SHOW: 80,
-};
+const CONFIG = Object.assign(
+  { BACKEND_URL: 'https://curio-backend-yxm1.onrender.com', PAGE_SIZE: 20 },
+  window.CURIO_CONFIG || {},
+);
 
-// ─────────────────────────────────────────────────────────────────
-//  CARD CACHE  —  persists card data across shuffles so bookmarks
-//  always work even after the feed reloads with new content
-// ─────────────────────────────────────────────────────────────────
-const cardCache = new Map();
+const TOPICS = [
+  { id: 'life-sciences-pharma', label: 'Life Sciences & Pharma', short: 'Life Sciences', icon: '🧬' },
+  { id: 'medicine',             label: 'Medicine & Health',      short: 'Medicine',      icon: '🩺' },
+  { id: 'ai-tech',              label: 'AI & Technology',        short: 'AI & Tech',     icon: '🤖' },
+  { id: 'physical-sciences',    label: 'Physical Sciences',      short: 'Physical Sciences', icon: '⚗️' },
+  { id: 'space',                label: 'Space & Cosmos',         short: 'Space',         icon: '🔭' },
+  { id: 'earth',                label: 'Earth & Environment',    short: 'Earth',         icon: '🌍' },
+  { id: 'society-economics',    label: 'Society & Economics',    short: 'Society',       icon: '🌐' },
+  { id: 'history',              label: 'History & Civilisation', short: 'History',       icon: '🏛' },
+  { id: 'arts-culture',         label: 'Arts & Culture',         short: 'Arts & Culture', icon: '🎨' },
+];
+const TOPIC = Object.fromEntries(TOPICS.map(t => [t.id, t]));
+
+const LS = {
+  theme: 'curio_theme', saved: 'curio_saved_cards', savedIds: 'curio_saved_ids',
+  read: 'curio_read', interests: 'curio_interests', hideRead: 'curio_hide_read',
+  hideInstall: 'curio_hide_install',
+};
+const MAX_READ = 3000;
 
 // ─────────────────────────────────────────────────────────────────
 //  STATE
 // ─────────────────────────────────────────────────────────────────
-const state = {
-  theme:       localStorage.getItem('curio_theme') || 'dark',
-  tab:         'discover',
-  activeTopic: 'all',
-  activeLang:  'all',
-  allCards:    [], // full unfiltered set
-  cards:       [],
-  savedIds:    JSON.parse(localStorage.getItem('curio_saved_ids')   || '[]'),
-  savedCards:  JSON.parse(localStorage.getItem('curio_saved_cards') || '[]'),
-};
-
-// ─────────────────────────────────────────────────────────────────
-//  UTILITIES
-// ─────────────────────────────────────────────────────────────────
-function shuffle(arr) {
-  const a = arr.slice();
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
+function loadJSON(key, fallback) {
+  try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch { return fallback; }
+}
+function saveJSON(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or blocked */ }
 }
 
-function stripHtml(html) {
-  return (html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const state = {
+  theme:     localStorage.getItem(LS.theme) || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
+  tab:       'discover',
+  view:      sessionStorage.getItem('curio_view') || 'foryou', // 'foryou' | 'all' | <topic id>
+  lang:      sessionStorage.getItem('curio_lang') || 'all',
+  interests: loadJSON(LS.interests, null), // null = never chosen
+  hideRead:  localStorage.getItem(LS.hideRead) === '1',
+  saved:     migrateSaved(),
+  read:      new Set(loadJSON(LS.read, [])),
+  // feed paging
+  items:     [],
+  urls:      new Set(),
+  nextOffset: 0,
+  seed:      newSeed(),
+  loading:   false,
+  requestId: 0,
+};
+
+function newSeed() { return 1 + Math.floor(Math.random() * 2147483000); }
+
+/** Older versions stored ids and cards separately; keep only the cards, newest first. */
+function migrateSaved() {
+  const cards = loadJSON(LS.saved, []);
+  if (!Array.isArray(cards)) return [];
+  const seen = new Set();
+  return cards
+    .filter(c => c && c.url && !seen.has(c.url) && seen.add(c.url))
+    .map(c => ({ ...c, savedAt: c.savedAt || 0 }))
+    .sort((a, b) => b.savedAt - a.savedAt);
+}
+function persistSaved() {
+  saveJSON(LS.saved, state.saved);
+  saveJSON(LS.savedIds, state.saved.map(c => c.id)); // kept for older builds
+  updateSavedBadge();
+}
+function isSaved(url) { return state.saved.some(c => c.url === url); }
+
+// ─────────────────────────────────────────────────────────────────
+//  SAFE HTML HELPERS
+// ─────────────────────────────────────────────────────────────────
+const $ = id => document.getElementById(id);
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/** Only http(s) links ever reach an href or src. */
+function safeUrl(u) {
+  try {
+    const url = new URL(String(u || ''), location.href);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+  } catch { return ''; }
+}
+
+function timeAgo(iso) {
+  const t = Date.parse(iso);
+  if (isNaN(t)) return '';
+  const s = (Date.now() - t) / 1000;
+  if (s < 0) return 'today';
+  if (s < 3600)   return Math.max(1, Math.round(s / 60)) + 'm ago';
+  if (s < 86400)  return Math.round(s / 3600) + 'h ago';
+  if (s < 604800) return Math.round(s / 86400) + 'd ago';
+  if (s < 2629800) return Math.round(s / 604800) + 'w ago';
+  return new Date(t).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+}
+function hostOf(u) {
+  try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; }
+}
+
+function cardLang(card) {
+  return card.lang || 'en';
 }
 
 // ─────────────────────────────────────────────────────────────────
 //  API
 // ─────────────────────────────────────────────────────────────────
-async function apiFetch(path) {
-  const r = await fetch(CONFIG.BACKEND_URL + path, { signal: AbortSignal.timeout(20000) });
-  if (!r.ok) throw new Error('Backend ' + r.status + ': ' + path);
+async function apiFetch(path, timeout = 25000) {
+  const r = await fetch(CONFIG.BACKEND_URL + path, { signal: AbortSignal.timeout(timeout) });
+  if (!r.ok) throw new Error('Backend ' + r.status);
   return r.json();
 }
 
-// Fetch full set: English mix + dedicated FR + dedicated AR
-// This guarantees language filter always has enough content
-async function loadContent() {
-  const [main, fr, ar] = await Promise.allSettled([
-    apiFetch('/api/feed?category=all&lang=all&limit=60'),
-    apiFetch('/api/feed?category=all&lang=fr&limit=20'),
-    apiFetch('/api/feed?category=all&lang=ar&limit=20'),
-  ]);
-  const all = [
-    ...(main.status === 'fulfilled' ? main.value.items || [] : []),
-    ...(fr.status   === 'fulfilled' ? fr.value.items   || [] : []),
-    ...(ar.status   === 'fulfilled' ? ar.value.items   || [] : []),
-  ];
-  const seen = new Set();
-  state.allCards = all.filter(c => {
-    if (seen.has(c.url)) return false;
-    seen.add(c.url);
-    return true;
-  });
-  state.cards = state.allCards;
-  state.allCards.forEach(c => cardCache.set(c.id, c));
-  // Persist cards for the session — so page reloads never show a blank feed
-  // or fetch uninvited. Content only changes when the user pulls down.
-  try { sessionStorage.setItem('curio_cards', JSON.stringify(state.allCards)); } catch {}
+function feedQuery(offset) {
+  const p = new URLSearchParams({ lang: state.lang, offset, limit: CONFIG.PAGE_SIZE, seed: state.seed });
+  if (state.view === 'foryou') {
+    p.set('category', 'all');
+    if (state.interests && state.interests.length && state.interests.length < TOPICS.length) {
+      p.set('topics', state.interests.join(','));
+    }
+  } else {
+    p.set('category', state.view);
+  }
+  return '/api/feed?' + p.toString();
 }
 
 // ─────────────────────────────────────────────────────────────────
 //  CARD RENDERING
 // ─────────────────────────────────────────────────────────────────
-// Source domain → language map (fallback when backend lang field is missing)
-const SOURCE_LANG = {
-  'monde-diplomatique.fr':'fr','ifri.org':'fr','orientxxi.info':'fr',
-  'slate.fr':'fr','aoc.media':'fr','scienceshumaines.com':'fr',
-  'courrierinternational.com':'fr','esprit.presse.fr':'fr',
-  'alternatives-economiques.fr':'fr','cnrs.fr':'fr','inserm.fr':'fr',
-  'inrae.fr':'fr','laviedesidees.fr':'fr','contretemps.eu':'fr',
-  'raseef22.net':'ar','madamasr.com':'ar','daraj.com':'ar',
-  'arab-reform.net':'ar','assafirarabi.com':'ar','aljumhuriya.net':'ar',
-  'jadaliyya.com':'ar','7iber.com':'ar','madarcenter.org':'ar',
+const ICON = {
+  bookmark: '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  share:    '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+  clock:    '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  check:    '<polyline points="20 6 9 17 4 12"/>',
+  shield:   '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
 };
-function cardLang(card) {
-  if (card.lang && card.lang !== 'en') return card.lang;
-  const src = card.source || '';
-  for (const [domain, lang] of Object.entries(SOURCE_LANG)) {
-    if (src.includes(domain)) return lang;
-  }
-  return 'en';
-}
+const svg = (name, cls = '') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 
-const TOPIC_ICONS = {
-  'life-sciences-pharma': '🧬',
-  'medicine':          '🩺',
-  'ai-tech':           '🤖',
-  'physical-sciences': '⚗️',
-  'space':             '🔭',
-  'earth':             '🌍',
-  'society-economics': '🌐',
-  'history':           '🏛',
-  'arts-culture':      '🎨',
-  'general':           '📖',
-};
-
-function tagClass(topic) {
-  return 'topic-tag tag-' + (topic || 'general');
-}
-
-function tagLabel(topic) {
-  const labels = {
-    'life-sciences-pharma': 'Life Sciences & Pharma',
-    'medicine':          'Medicine',
-    'ai-tech':           'AI & Tech',
-    'physical-sciences': 'Physical Sciences',
-    'space':             'Space',
-    'earth':             'Earth',
-    'society-economics': 'Society & Economics',
-    'history':           'History',
-    'arts-culture':      'Arts & Culture',
-    'general':           'General',
-  };
-  return labels[topic] || (topic ? topic.charAt(0).toUpperCase() + topic.slice(1) : 'General');
-}
-
-function cardImageHtml(card) {
-  const icon = TOPIC_ICONS[card.topic] || '📖';
+function imageHtml(card) {
+  const t = TOPIC[card.topic];
+  const img = safeUrl(card.image);
+  const fallback = `<div class="img-fallback tint-${esc(card.topic || 'general')}" ${img ? 'hidden' : ''}><span>${t ? t.icon : '📖'}</span></div>`;
   return `
     <div class="card-img-wrap">
-      <img
-        src="${(card.image || '').replace(/"/g, '&quot;')}"
-        alt="${(card.title || '').replace(/"/g, '&quot;')}"
-        loading="lazy"
-        onload="this.classList.remove('loading')"
-        onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"
-        class="loading"
-      >
-      <div class="img-fallback" style="display:none">${icon}</div>
-      <span class="${tagClass(card.topic)} topic-badge-img">${tagLabel(card.topic)}</span>
+      ${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" class="loading">` : ''}
+      ${fallback}
+      <span class="topic-tag tag-${esc(card.topic || 'general')} topic-badge-img">${esc(t ? t.short : 'General')}</span>
+      ${card.type === 'research' ? '<span class="topic-tag tag-research research-badge">Research</span>' : ''}
     </div>`;
 }
 
-function cardActionsHtml(card) {
-  const saved = state.savedIds.includes(card.id);
-  const safeUrl = encodeURIComponent(card.url || '');
-  return `
-    <div class="card-actions">
-      <button class="save-btn ${saved ? 'saved' : ''}"
-              onclick="toggleSave('${card.id}', this)"
-              aria-label="${saved ? 'Unsave' : 'Save'}">
-        <svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-        </svg>
-      </button>
-      <button class="copy-btn"
-              onclick="copyLink('${safeUrl}', this)"
-              aria-label="Copy link">
-        <svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
-          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
-        </svg>
-        Copy link
-      </button>
-    </div>`;
-}
-
-function buildCard(card, isOtd) {
+function buildCard(card) {
   const el = document.createElement('article');
-  el.className = 'card' + (isOtd ? ' card-otd' : '') + (cardLang(card) === 'ar' ? ' card-rtl' : '');
-  el.dataset.id   = card.id;
-  el.dataset.lang = cardLang(card);
+  const lang = cardLang(card);
+  const url = safeUrl(card.url);
+  const read = state.read.has(card.url);
+  el.className = 'card' + (lang === 'ar' ? ' card-rtl' : '') + (read ? ' is-read' : '');
+  el.dataset.url = card.url;
+  el.lang = lang;
+  const when = timeAgo(card.pubDate);
+  const reliability = card.reliability ? `<span class="reliability" title="Source reliability score${card.stance ? ' · ' + esc(card.stance) : ''}">${svg('shield')}${Number(card.reliability) | 0}</span>` : '';
+  const saved = isSaved(card.url);
   el.innerHTML = `
-    ${cardImageHtml(card)}
-    <div class="card-body">
-      <div class="card-meta">
-        <span class="source-label">
-          ${(card.sourceLabel || card.source || '')}
-          ${card.verified ? '<span class="verified-check"><svg viewBox="0 0 10 10"><path d="M1.5 5l2.5 2.5 4.5-4.5"/></svg></span>' : ''}
-        </span>
-        <span class="read-time">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-          ${card.readTime || '3 min'}
-        </span>
+    ${url ? `<a class="card-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" data-action="open">` : '<div class="card-link">'}
+      ${imageHtml(card)}
+      <div class="card-body" ${lang === 'ar' ? 'dir="rtl"' : ''}>
+        <div class="card-meta">
+          <span class="source-label">${esc(card.sourceLabel || card.source || hostOf(url))}</span>
+          ${reliability}
+          ${when ? `<span class="dot" aria-hidden="true">·</span><time datetime="${esc(card.pubDate)}">${esc(when)}</time>` : ''}
+          <span class="read-flag" ${read ? '' : 'hidden'}>${svg('check')}Read</span>
+        </div>
+        <h2 class="card-title">${esc(card.title)}</h2>
+        ${card.excerpt ? `<p class="card-excerpt">${esc(card.excerpt)}</p>` : ''}
       </div>
-      <a class="card-title-link" href="${card.url || '#'}" target="_blank" rel="noopener noreferrer">
-        <h2 class="card-title">${card.title || ''}</h2>
-      </a>
-      <p class="card-excerpt">${card.excerpt || ''}</p>
-      ${cardActionsHtml(card)}
+    ${url ? '</a>' : '</div>'}
+    <div class="card-actions">
+      <span class="read-time">${svg('clock')}${esc(card.readTime || '3 min')}</span>
+      <div class="action-group">
+        <button class="act-btn share-btn" data-action="share" aria-label="Share">${svg('share')}<span>Share</span></button>
+        <button class="act-btn save-btn ${saved ? 'saved' : ''}" data-action="save" aria-pressed="${saved}" aria-label="${saved ? 'Remove from saved' : 'Save'}">${svg('bookmark')}</button>
+      </div>
     </div>`;
+  const img = el.querySelector('img');
+  if (img) {
+    img.addEventListener('load', () => img.classList.remove('loading'), { once: true });
+    img.addEventListener('error', () => { img.remove(); el.querySelector('.img-fallback').hidden = false; }, { once: true });
+  }
   return el;
 }
 
-// ─────────────────────────────────────────────────────────────────
-//  RENDER DISCOVER
-// ─────────────────────────────────────────────────────────────────
-function renderDiscover() {
-  const container = document.getElementById('discover-cards');
-  container.innerHTML = '';
-
-  // Filter locally from full card set — no API call needed
-  let cards = state.allCards.length ? state.allCards : state.cards;
-
-  if (state.activeTopic !== 'all') {
-    cards = cards.filter(c => c.topic === state.activeTopic);
-  }
-  if (state.activeLang !== 'all') {
-    cards = cards.filter(c => cardLang(c) === state.activeLang);
-  }
-
-  if (!cards.length) {
-    const langMsg = state.activeLang !== 'all' ? ' in this language' : '';
-    const topicMsg = state.activeTopic !== 'all' ? ' in this category' : '';
-    container.innerHTML = `<p class="empty-state">No articles found${topicMsg}${langMsg}. Pull down to refresh.</p>`;
-    return;
-  }
-
-  cards.forEach(card => container.appendChild(buildCard(card, false)));
+function skeletons(n = 3) {
+  return Array.from({ length: n }, () =>
+    '<div class="card skeleton" aria-hidden="true"><div class="sk-img"></div><div class="card-body"><div class="sk-line w40"></div><div class="sk-line w90 tall"></div><div class="sk-line w70 tall"></div><div class="sk-line w100"></div></div></div>',
+  ).join('');
 }
 
 // ─────────────────────────────────────────────────────────────────
-//  RENDER SAVED
+//  DISCOVER FEED (paged, infinite scroll)
+// ─────────────────────────────────────────────────────────────────
+function visible(card) {
+  if (state.hideRead && state.read.has(card.url)) return false;
+  return true;
+}
+
+function setStatus(html) { $('discover-status').innerHTML = html; }
+
+function feedTitle() {
+  if (state.view === 'foryou') return 'For you';
+  if (state.view === 'all') return 'Everything';
+  return TOPIC[state.view]?.label || 'Discover';
+}
+
+/** Start a fresh feed (filter change, refresh). */
+async function resetFeed({ newOrder = false } = {}) {
+  if (newOrder) state.seed = newSeed();
+  state.items = [];
+  state.urls = new Set();
+  state.nextOffset = 0;
+  state.requestId++;
+  state.loading = false;
+  $('feed-title').textContent = feedTitle();
+  $('discover-cards').innerHTML = skeletons(3);
+  $('feed-end').hidden = true;
+  setStatus('');
+  $('feed').scrollTop = 0;
+  await loadMore();
+}
+
+async function loadMore() {
+  if (state.loading || state.nextOffset === null) return;
+  state.loading = true;
+  const reqId = state.requestId;
+  const container = $('discover-cards');
+  const first = state.nextOffset === 0;
+  if (!first) container.insertAdjacentHTML('beforeend', '<div class="more-loading" aria-hidden="true"><div class="spinner"></div></div>');
+
+  let data = null;
+  let attempt = 0;
+  const delays = [4000, 8000, 15000, 25000];
+  while (!data && reqId === state.requestId) {
+    try {
+      data = await apiFetch(feedQuery(state.nextOffset));
+    } catch (e) {
+      if (!navigator.onLine) { setStatus('<p class="empty-state">You\'re offline. Pull down to try again when you\'re back online.</p>'); break; }
+      if (attempt >= delays.length) {
+        setStatus('<p class="empty-state">Couldn\'t reach the server. <button class="link-btn" data-action="retry">Try again</button></p>');
+        break;
+      }
+      if (first) setStatus('<p class="waking">Waking the server up — this can take up to a minute on the first visit…</p>');
+      await new Promise(r => setTimeout(r, delays[attempt++]));
+    }
+  }
+  if (reqId !== state.requestId) return; // filters changed meanwhile
+  container.querySelector('.more-loading')?.remove();
+  if (first) container.innerHTML = '';
+  state.loading = false;
+  if (!data) return;
+  setStatus('');
+
+  const fresh = (data.items || []).filter(c => c && c.url && !state.urls.has(c.url));
+  fresh.forEach(c => state.urls.add(c.url));
+  state.items.push(...fresh);
+  state.nextOffset = data.nextOffset;
+
+  const frag = document.createDocumentFragment();
+  fresh.filter(visible).forEach(c => frag.appendChild(buildCard(c)));
+  container.appendChild(frag);
+  persistSession();
+
+  if (state.nextOffset === null) {
+    if (!state.items.some(visible)) {
+      container.innerHTML = `<p class="empty-state">Nothing here yet${state.lang !== 'all' ? ' in this language' : ''}. Try another topic or language.</p>`;
+    } else {
+      $('feed-end').hidden = false;
+    }
+  } else if (container.children.length < 6 || isNearBottom()) {
+    // Not enough to scroll yet (e.g. everything was already read) — keep going.
+    loadMore();
+  }
+}
+
+function isNearBottom() {
+  const f = $('feed');
+  return f.scrollHeight - f.scrollTop - f.clientHeight < 800;
+}
+
+function setupInfiniteScroll() {
+  const io = new IntersectionObserver(entries => {
+    if (entries.some(e => e.isIntersecting) && state.tab === 'discover') loadMore();
+  }, { root: $('feed'), rootMargin: '0px 0px 1200px 0px' });
+  io.observe($('scroll-sentinel'));
+}
+
+/** Keep the current feed for this browser session so a reload doesn't refetch. */
+function persistSession() {
+  try {
+    sessionStorage.setItem('curio_feed', JSON.stringify({
+      key: sessionKey(), items: state.items, nextOffset: state.nextOffset, seed: state.seed, at: Date.now(),
+    }));
+  } catch { /* quota */ }
+}
+function sessionKey() { return [state.view, state.lang, (state.interests || []).join(',')].join('|'); }
+function restoreSession() {
+  try {
+    const s = JSON.parse(sessionStorage.getItem('curio_feed'));
+    if (!s || s.key !== sessionKey() || Date.now() - s.at > 60 * 60 * 1000 || !s.items.length) return false;
+    state.items = s.items;
+    state.urls = new Set(s.items.map(c => c.url));
+    state.nextOffset = s.nextOffset;
+    state.seed = s.seed;
+    $('feed-title').textContent = feedTitle();
+    const frag = document.createDocumentFragment();
+    s.items.filter(visible).forEach(c => frag.appendChild(buildCard(c)));
+    $('discover-cards').innerHTML = '';
+    $('discover-cards').appendChild(frag);
+    $('feed-end').hidden = state.nextOffset !== null;
+    return true;
+  } catch { return false; }
+}
+
+// ─────────────────────────────────────────────────────────────────
+//  CARD ACTIONS (one delegated listener)
+// ─────────────────────────────────────────────────────────────────
+function findCard(url) {
+  return state.items.find(c => c.url === url) || state.saved.find(c => c.url === url);
+}
+
+function markRead(url) {
+  if (state.read.has(url)) return;
+  state.read.add(url);
+  const arr = [...state.read];
+  if (arr.length > MAX_READ) arr.splice(0, arr.length - MAX_READ);
+  state.read = new Set(arr);
+  saveJSON(LS.read, arr);
+  document.querySelectorAll('.card').forEach(el => {
+    if (el.dataset.url !== url) return;
+    el.classList.add('is-read');
+    el.querySelector('.read-flag').hidden = false;
+  });
+}
+
+function toggleSave(url) {
+  const card = findCard(url);
+  if (!card) return;
+  const was = isSaved(url);
+  if (was) state.saved = state.saved.filter(c => c.url !== url);
+  else state.saved.unshift({ ...card, savedAt: Date.now() });
+  persistSaved();
+  document.querySelectorAll('.card').forEach(el => {
+    if (el.dataset.url !== url) return;
+    const b = el.querySelector('.save-btn');
+    b.classList.toggle('saved', !was);
+    b.setAttribute('aria-pressed', String(!was));
+    b.setAttribute('aria-label', !was ? 'Remove from saved' : 'Save');
+  });
+  toast(was ? 'Removed from saved' : 'Saved');
+}
+
+async function share(url) {
+  const card = findCard(url);
+  const link = safeUrl(url);
+  if (!link) return;
+  if (navigator.share) {
+    try { await navigator.share({ title: card?.title || 'Curio', text: card?.title || '', url: link }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(link); toast('Link copied'); }
+  catch { window.open(link, '_blank', 'noopener'); }
+}
+
+let toastTimer;
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function setupCardActions() {
+  document.addEventListener('click', e => {
+    const target = e.target.closest('[data-action]');
+    if (!target) return;
+    const action = target.dataset.action;
+    const holder = target.closest('[data-url]');
+    const url = holder?.dataset.url;
+    if (action === 'open' && url) markRead(url);
+    else if (action === 'save' && url) { e.preventDefault(); toggleSave(url); }
+    else if (action === 'share' && url) { e.preventDefault(); share(url); }
+    else if (action === 'unsave' && url) { e.preventDefault(); toggleSave(url); renderSaved(); }
+    else if (action === 'retry') { e.preventDefault(); resetFeed(); }
+  });
+  // Middle-click / cmd-click also count as opening.
+  document.addEventListener('auxclick', e => {
+    const a = e.target.closest('[data-action="open"]');
+    const url = a?.closest('[data-url]')?.dataset.url;
+    if (url) markRead(url);
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────
+//  SAVED
 // ─────────────────────────────────────────────────────────────────
 function renderSaved() {
-  const container = document.getElementById('saved-list');
-  const empty     = document.getElementById('saved-empty');
-  container.innerHTML = '';
+  const list = $('saved-list');
+  const q = $('saved-search').value.trim().toLowerCase();
+  const items = state.saved.filter(c => !q ||
+    [c.title, c.sourceLabel, c.source, c.excerpt, TOPIC[c.topic]?.label].join(' ').toLowerCase().includes(q));
 
-  if (!state.savedCards.length) {
-    empty.style.display = 'block';
+  $('saved-empty').hidden = state.saved.length > 0;
+  $('export-btn').hidden = !state.saved.length;
+  list.innerHTML = '';
+  if (state.saved.length && !items.length) {
+    list.innerHTML = '<li class="empty-state">No saved articles match your search.</li>';
     return;
   }
-  empty.style.display = 'none';
-
-  state.savedCards.forEach(card => {
-    const el = document.createElement('div');
-    el.className = 'saved-item';
-    el.innerHTML = `
-      <div class="saved-thumb">
-        <img src="${card.image || ''}" alt="" loading="lazy" onerror="this.src=''">
-      </div>
-      <div class="saved-body">
-        <div class="saved-title">${card.title || ''}</div>
-        <div class="saved-meta">${card.sourceLabel || card.source || ''} · ${tagLabel(card.topic)} · ${card.readTime || '3 min'}</div>
-      </div>
-      <button class="saved-del" onclick="removeSaved('${card.id}')" aria-label="Remove">✕</button>`;
-    el.querySelector('.saved-thumb').onclick = () => window.open(card.url, '_blank');
-    el.querySelector('.saved-body').onclick  = () => window.open(card.url, '_blank');
-    container.appendChild(el);
-  });
-}
-
-// ─────────────────────────────────────────────────────────────────
-//  INTERACTIONS
-// ─────────────────────────────────────────────────────────────────
-
-// Fixed bookmark: looks up card from cardCache (persists across shuffles)
-function toggleSave(id, btn) {
-  // Find card — first in cardCache (survives shuffles), then current state
-  let card = cardCache.get(id);
-  if (!card) card = state.cards.find(c => c.id === id);
-  if (!card) return;
-
-  const isSaved = state.savedIds.includes(id);
-
-  if (isSaved) {
-    state.savedIds   = state.savedIds.filter(x => x !== id);
-    state.savedCards = state.savedCards.filter(c => c.id !== id);
-  } else {
-    state.savedIds.push(id);
-    state.savedCards.push(card);
+  const frag = document.createDocumentFragment();
+  for (const c of items) {
+    const li = document.createElement('li');
+    li.className = 'saved-item';
+    li.dataset.url = c.url;
+    const img = safeUrl(c.image);
+    const t = TOPIC[c.topic];
+    const savedOn = c.savedAt ? new Date(c.savedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
+    li.innerHTML = `
+      <a class="saved-link" href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" data-action="open">
+        <span class="saved-thumb tint-${esc(c.topic || 'general')}">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span>${t ? t.icon : '📖'}</span>`}</span>
+        <span class="saved-body">
+          <span class="saved-title" ${cardLang(c) === 'ar' ? 'dir="rtl"' : ''}>${esc(c.title)}</span>
+          <span class="saved-meta">${esc(c.sourceLabel || hostOf(c.url))} · ${esc(t ? t.short : 'General')}${savedOn ? ' · saved ' + esc(savedOn) : ''}</span>
+          <span class="saved-domain">${esc(hostOf(c.url))}</span>
+        </span>
+      </a>
+      <button class="act-btn share-btn" data-action="share" aria-label="Share ${esc(c.title)}">${svg('share')}</button>
+      <button class="saved-del" data-action="unsave" aria-label="Remove ${esc(c.title)} from saved">✕</button>`;
+    li.querySelector('img')?.addEventListener('error', ev => { ev.target.replaceWith(Object.assign(document.createElement('span'), { textContent: t ? t.icon : '📖' })); }, { once: true });
+    frag.appendChild(li);
   }
-
-  // Update all bookmark buttons for this card across the rendered feed
-  document.querySelectorAll('[data-id="' + id + '"] .save-btn').forEach(b => {
-    b.classList.toggle('saved', !isSaved);
-    b.setAttribute('aria-label', !isSaved ? 'Unsave' : 'Save');
-  });
-  // Also update the clicked button directly (in case data-id lookup missed it)
-  if (btn) {
-    btn.classList.toggle('saved', !isSaved);
-  }
-
-  localStorage.setItem('curio_saved_ids',   JSON.stringify(state.savedIds));
-  localStorage.setItem('curio_saved_cards', JSON.stringify(state.savedCards));
+  list.appendChild(frag);
 }
 
-function removeSaved(id) {
-  state.savedIds   = state.savedIds.filter(x => x !== id);
-  state.savedCards = state.savedCards.filter(c => c.id !== id);
-  localStorage.setItem('curio_saved_ids',   JSON.stringify(state.savedIds));
-  localStorage.setItem('curio_saved_cards', JSON.stringify(state.savedCards));
-  renderSaved();
+function exportSaved() {
+  const lines = ['# Curio — saved articles', '', `Exported ${new Date().toLocaleString()}`, ''];
+  for (const c of state.saved) {
+    lines.push(`- [${c.title.replace(/[[\]]/g, '')}](${c.url}) — ${c.sourceLabel || hostOf(c.url)}${c.pubDate ? ', ' + new Date(c.pubDate).toLocaleDateString() : ''}`);
+  }
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/markdown' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: 'curio-saved.md' });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
 
-function copyLink(encodedUrl, btn) {
-  const url = decodeURIComponent(encodedUrl);
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(url).then(() => {
-      btn.classList.add('copied');
-      const orig = btn.innerHTML;
-      btn.innerHTML = '<svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg> Copied!';
-      setTimeout(() => { btn.innerHTML = orig; btn.classList.remove('copied'); }, 1800);
-    }).catch(() => window.open(url, '_blank'));
-  } else {
-    window.open(url, '_blank');
-  }
+function updateSavedBadge() {
+  const b = $('saved-count');
+  b.textContent = state.saved.length > 99 ? '99+' : String(state.saved.length);
+  b.hidden = !state.saved.length;
 }
 
 // ─────────────────────────────────────────────────────────────────
-//  NAVIGATION & FILTER
+//  NAVIGATION, FILTERS, MENUS
 // ─────────────────────────────────────────────────────────────────
-let savedDiscoverScroll = 0;
+let discoverScroll = 0;
 
 function setTab(tab) {
-  const feed = document.getElementById('feed');
-
-  // Save scroll position when leaving discover
-  if (state.tab === 'discover') savedDiscoverScroll = feed.scrollTop;
-
+  const feed = $('feed');
+  if (state.tab === 'discover') discoverScroll = feed.scrollTop;
   state.tab = tab;
-  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
-
-  document.getElementById('feed-discover').style.display = tab === 'discover' ? 'block' : 'none';
-  document.getElementById('feed-saved').style.display    = tab === 'saved'    ? 'block' : 'none';
-  document.getElementById('filter-wrap').style.display   = tab === 'discover' ? 'block' : 'none';
-
-  if (tab === 'saved') {
-    feed.scrollTop = 0;
-    renderSaved();
-  }
-
-  // Restore discover scroll position when returning
-  if (tab === 'discover') {
-    requestAnimationFrame(() => { feed.scrollTop = savedDiscoverScroll; });
-  }
+  document.querySelectorAll('.nav-item').forEach(el => {
+    const on = el.dataset.tab === tab;
+    el.classList.toggle('active', on);
+    if (on) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+  });
+  $('feed-discover').hidden = tab !== 'discover';
+  $('feed-saved').hidden = tab !== 'saved';
+  $('filter-wrap').hidden = tab !== 'discover';
+  if (tab === 'saved') { feed.scrollTop = 0; renderSaved(); }
+  else requestAnimationFrame(() => { feed.scrollTop = discoverScroll; });
 }
 
-function setTopic(topic) {
-  state.activeTopic = topic;
-  document.querySelectorAll('[data-topic]').forEach(p => p.classList.toggle('active', p.dataset.topic === topic));
-  const btn = document.getElementById('filter-btn');
-  if (btn) btn.classList.toggle('active', topic !== 'all');
-  document.getElementById('filter-dropdown').classList.remove('open');
-  // Filter locally — no new API call
-  if (state.tab === 'discover') renderDiscover();
+function renderTopicMenu() {
+  const opts = [
+    { id: 'foryou', label: '✨ For you' },
+    { id: 'all', label: 'Everything' },
+    ...TOPICS.map(t => ({ id: t.id, label: `${t.icon} ${t.label}` })),
+  ];
+  $('filter-dropdown').innerHTML = opts.map(o =>
+    `<button class="filter-opt ${state.view === o.id ? 'active' : ''}" role="menuitemradio" aria-checked="${state.view === o.id}" data-view="${o.id}">${esc(o.label)}</button>`,
+  ).join('') + '<button class="filter-opt menu-extra" role="menuitem" data-open="interests">⚙︎ Edit interests</button>';
+  $('filter-btn').classList.toggle('active', state.view !== 'foryou');
 }
 
-function toggleFilterDropdown() {
-  document.getElementById('filter-dropdown').classList.toggle('open');
+function setView(view) {
+  if (state.view === view) return;
+  state.view = view;
+  sessionStorage.setItem('curio_view', view);
+  renderTopicMenu();
+  resetFeed();
+}
+
+function setLang(lang) {
+  if (state.lang === lang) return;
+  state.lang = lang;
+  sessionStorage.setItem('curio_lang', lang);
+  syncLangMenu();
+  resetFeed();
+}
+
+function syncLangMenu() {
+  const lang = state.lang;
+  document.querySelectorAll('[data-lang]').forEach(o => {
+    o.classList.toggle('active', o.dataset.lang === lang);
+    o.setAttribute('aria-checked', String(o.dataset.lang === lang));
+  });
+  $('lang-btn').classList.toggle('active', lang !== 'all');
+}
+
+function closeMenus(except) {
+  for (const [btn, menu] of [['lang-btn', 'lang-dropdown'], ['filter-btn', 'filter-dropdown']]) {
+    if (menu === except) continue;
+    $(menu).classList.remove('open');
+    $(btn).setAttribute('aria-expanded', 'false');
+  }
+}
+function toggleMenu(btnId, menuId) {
+  const open = !$(menuId).classList.contains('open');
+  closeMenus(menuId);
+  $(menuId).classList.toggle('open', open);
+  $(btnId).setAttribute('aria-expanded', String(open));
+  if (open) $(menuId).querySelector('.active, .filter-opt')?.focus();
+}
+
+function setupMenus() {
+  $('lang-btn').addEventListener('click', e => { e.stopPropagation(); toggleMenu('lang-btn', 'lang-dropdown'); });
+  $('filter-btn').addEventListener('click', e => { e.stopPropagation(); toggleMenu('filter-btn', 'filter-dropdown'); });
+  $('lang-dropdown').addEventListener('click', e => {
+    const o = e.target.closest('[data-lang]');
+    if (o) { closeMenus(); setLang(o.dataset.lang); }
+  });
+  $('filter-dropdown').addEventListener('click', e => {
+    const o = e.target.closest('[data-view], [data-open]');
+    if (!o) return;
+    closeMenus();
+    if (o.dataset.open === 'interests') openInterests();
+    else setView(o.dataset.view);
+  });
+  document.addEventListener('click', () => closeMenus());
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeMenus();
+    // Arrow keys inside an open menu
+    const menu = e.target.closest?.('.filter-dropdown.open');
+    if (menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const items = [...menu.querySelectorAll('.filter-opt')];
+      const i = items.indexOf(document.activeElement);
+      items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+    }
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────
-//  SHUFFLE
+//  INTERESTS SHEET
 // ─────────────────────────────────────────────────────────────────
+function openInterests() {
+  const chosen = new Set(state.interests || TOPICS.map(t => t.id));
+  $('interest-chips').innerHTML = TOPICS.map(t => `
+    <label class="chip">
+      <input type="checkbox" value="${t.id}" ${chosen.has(t.id) ? 'checked' : ''}>
+      <span>${t.icon} ${esc(t.label)}</span>
+    </label>`).join('');
+  $('hide-read').checked = state.hideRead;
+  updateInterestsButton();
+  $('interests').showModal();
+}
+function chosenInterests() {
+  return [...$('interest-chips').querySelectorAll('input:checked')].map(i => i.value);
+}
+function updateInterestsButton() {
+  const n = chosenInterests().length;
+  $('interests-save').disabled = n === 0;
+  $('interests-save').textContent = n === 0 ? 'Pick at least one' : 'Show my feed';
+}
+function setupInterests() {
+  $('interest-chips').addEventListener('change', updateInterestsButton);
+  $('interests-all').addEventListener('click', () => {
+    $('interest-chips').querySelectorAll('input').forEach(i => { i.checked = true; });
+    updateInterestsButton();
+  });
+  $('interests-form').addEventListener('submit', () => {
+    const picks = chosenInterests();
+    if (!picks.length) return;
+    const changed = JSON.stringify(picks) !== JSON.stringify(state.interests) || $('hide-read').checked !== state.hideRead;
+    state.interests = picks;
+    state.hideRead = $('hide-read').checked;
+    saveJSON(LS.interests, picks);
+    localStorage.setItem(LS.hideRead, state.hideRead ? '1' : '0');
+    if (changed) { state.view = 'foryou'; renderTopicMenu(); resetFeed(); }
+  });
+  // First launch: if the sheet is dismissed without choosing, use every topic.
+  $('interests').addEventListener('close', () => {
+    if (!state.interests) { state.interests = TOPICS.map(t => t.id); saveJSON(LS.interests, state.interests); }
+  });
+}
+
 // ─────────────────────────────────────────────────────────────────
 //  PULL TO REFRESH
 // ─────────────────────────────────────────────────────────────────
-const REFRESH_COOLDOWN_MS = 1 * 60 * 1000; // 1 minute
-let lastRefreshTime = 0;
-
-function timeUntilRefresh() {
-  const ms   = REFRESH_COOLDOWN_MS - (Date.now() - lastRefreshTime);
-  if (ms <= 0) return null;
-  return 'New curiosities may be refreshed once a minute';
-}
-
-function showPTRMessage(msg, duration = 2200) {
-  const ptr = document.getElementById('ptr-indicator');
-  ptr.style.height  = '48px';
-  ptr.style.opacity = '1';
-  ptr.classList.add('message');
-  ptr.querySelector('.ptr-label').textContent = msg;
-  setTimeout(() => {
-    ptr.style.height  = '0';
-    ptr.style.opacity = '0';
-    ptr.classList.remove('message');
-    ptr.querySelector('.ptr-label').textContent = '';
-  }, duration);
-}
-
 function setupPullToRefresh() {
-  const feed      = document.getElementById('feed');
-  const ptr       = document.getElementById('ptr-indicator');
-  let startY      = 0;
-  let pulling     = false;
-  let triggered   = false;
+  const feed = $('feed');
+  const ptr = $('ptr-indicator');
+  const arrow = ptr.querySelector('.ptr-arrow');
   const THRESHOLD = 72;
+  let startY = 0, pulling = false, ready = false;
+
+  const reset = () => { ptr.style.height = '0'; ptr.style.opacity = '0'; ptr.classList.remove('ready', 'loading'); arrow.style.transform = ''; };
 
   feed.addEventListener('touchstart', e => {
-    if (feed.scrollTop === 0 && state.tab === 'discover') {
-      startY    = e.touches[0].clientY;
-      pulling   = true;
-      triggered = false;
+    if (feed.scrollTop <= 0 && state.tab === 'discover' && !state.loading) {
+      startY = e.touches[0].clientY; pulling = true; ready = false;
     }
   }, { passive: true });
 
   feed.addEventListener('touchmove', e => {
     if (!pulling) return;
-    const dist    = e.touches[0].clientY - startY;
-    if (dist <= 0) { pulling = false; ptr.style.height = '0'; ptr.style.opacity = '0'; return; }
-    const clamped = Math.min(dist * 0.45, THRESHOLD + 16);
-    ptr.style.height  = clamped + 'px';
-    ptr.style.opacity = Math.min(clamped / THRESHOLD, 1);
-    // Rotate arrow as user pulls — 0° at start, 180° at threshold
-    const rotation = Math.min((clamped / THRESHOLD) * 180, 180);
-    const arrow = ptr.querySelector('.ptr-arrow');
-    if (arrow) arrow.style.transform = `rotate(${rotation}deg)`;
-    if (clamped >= THRESHOLD && !triggered) { triggered = true;  ptr.classList.add('ready'); }
-    else if (clamped < THRESHOLD)           { triggered = false; ptr.classList.remove('ready'); }
+    const dist = e.touches[0].clientY - startY;
+    if (dist <= 0) { pulling = false; reset(); return; }
+    const h = Math.min(dist * 0.45, THRESHOLD + 16);
+    ptr.style.height = h + 'px';
+    ptr.style.opacity = Math.min(h / THRESHOLD, 1);
+    arrow.style.transform = `rotate(${Math.min((h / THRESHOLD) * 180, 180)}deg)`;
+    ready = h >= THRESHOLD;
+    ptr.classList.toggle('ready', ready);
   }, { passive: true });
 
   feed.addEventListener('touchend', async () => {
     if (!pulling) return;
     pulling = false;
-    ptr.classList.remove('ready');
-    const arrow = ptr.querySelector('.ptr-arrow');
-    if (arrow) arrow.style.transform = '';
-
-    if (triggered) {
-      const wait = timeUntilRefresh();
-      if (wait) {
-        showPTRMessage('New curiosities may be refreshed once a minute');
-      } else {
-        ptr.style.height  = '48px';
-        ptr.style.opacity = '1';
-        ptr.classList.add('loading');
-        await doShuffle();
-        ptr.style.height  = '0';
-        ptr.style.opacity = '0';
-        ptr.classList.remove('loading');
-      }
-    } else {
-      ptr.style.height  = '0';
-      ptr.style.opacity = '0';
-    }
+    if (!ready) return reset();
+    ptr.style.height = '48px';
+    ptr.classList.add('loading');
+    await resetFeed({ newOrder: true });
+    reset();
   });
-}
-
-async function doShuffle() {
-  const cards     = document.getElementById('discover-cards');
-  const loadingEl = document.getElementById('discover-loading');
-  // Clear session — this pull will become the new session
-  try { sessionStorage.removeItem('curio_cards'); } catch {}
-  cards.innerHTML = '';
-  loadingEl.style.display = 'flex';
-  loadingEl.innerHTML = '<div class="spinner"></div><p>Gathering curiosities…</p>';
-  try {
-    await loadContent();
-    lastRefreshTime = Date.now();
-    localStorage.setItem('curio_last_load', Date.now());
-    loadingEl.style.display = 'none';
-    renderDiscover();
-  } catch {
-    loadingEl.innerHTML = '<div class="spinner"></div><p>Server waking up…<br><small>~30 seconds</small></p>';
-    setTimeout(async () => {
-      try {
-        await loadContent();
-        loadingEl.style.display = 'none';
-        renderDiscover();
-      } catch {
-        loadingEl.style.display = 'none';
-        cards.innerHTML = '<p class="empty-state">Could not reach the server. Pull down to try again.</p>';
-      }
-    }, 35000);
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────
 //  THEME
 // ─────────────────────────────────────────────────────────────────
+const SUN = '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>';
+const MOON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+
 function setTheme(theme) {
   state.theme = theme;
-  document.getElementById('app').dataset.theme = theme;
-  localStorage.setItem('curio_theme', theme);
-  document.getElementById('theme-color-meta').content = theme === 'dark' ? '#0d0f14' : '#f4f0e8';
-  const icon = document.getElementById('theme-icon');
-  if (theme === 'light') {
-    icon.innerHTML = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
-  } else {
-    icon.innerHTML = `<circle cx="12" cy="12" r="5"/>
-      <line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>
-      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
-      <line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>
-      <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>`;
-  }
+  $('app').dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  document.body.style.background = theme === 'dark' ? '#08090d' : '#e9e4da';
+  localStorage.setItem(LS.theme, theme);
+  $('theme-color-meta').content = theme === 'dark' ? '#0d0f14' : '#f4f0e8';
+  $('theme-icon').innerHTML = theme === 'dark' ? SUN : MOON;
+  $('theme-btn').setAttribute('aria-label', theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
 }
 
 // ─────────────────────────────────────────────────────────────────
-//  KEEP-ALIVE  —  Ping backend every 14 min so Render never sleeps
-// ─────────────────────────────────────────────────────────────────
-function startKeepAlive() {
-  const ping = () => fetch(CONFIG.BACKEND_URL + '/health', { signal: AbortSignal.timeout(5000) }).catch(() => {});
-  ping();
-  setInterval(ping, 14 * 60 * 1000);
-}
-
-// ─────────────────────────────────────────────────────────────────
-//  PWA
+//  PWA & CONNECTIVITY
 // ─────────────────────────────────────────────────────────────────
 function registerSW() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      w?.addEventListener('statechange', () => {
+        if (w.state === 'installed' && navigator.serviceWorker.controller) toast('Curio was updated — reopen to see what\'s new');
+      });
+    });
+  }).catch(() => {});
 }
 
-function showInstallBanner(prompt) {
-  const banner = document.createElement('div');
-  banner.className = 'install-banner';
-  banner.innerHTML = `
-    <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-    <div class="install-text"><b>Install Curio</b><small>Add to home screen · works offline</small></div>
-    <button class="install-action" id="install-yes">Install</button>
-    <button class="install-close" id="install-no">✕</button>`;
-  document.getElementById('discover-otd').prepend(banner);
-  document.getElementById('install-yes').onclick = async () => {
-    if (prompt) { prompt.prompt(); await prompt.userChoice; }
-    banner.remove();
+function showInstallBanner(promptEvent) {
+  const slot = $('install-slot');
+  slot.innerHTML = `
+    <div class="install-banner" role="region" aria-label="Install Curio">
+      <img src="icons/icon-192.png" alt="" width="32" height="32">
+      <div class="install-text"><b>Install Curio</b><small>Add it to your home screen</small></div>
+      <button class="install-action" id="install-yes">Install</button>
+      <button class="install-close" id="install-no" aria-label="Dismiss">✕</button>
+    </div>`;
+  $('install-yes').onclick = async () => {
+    promptEvent.prompt();
+    await promptEvent.userChoice.catch(() => {});
+    slot.innerHTML = '';
   };
-  document.getElementById('install-no').onclick = () => {
-    banner.remove();
-    localStorage.setItem('curio_hide_install', '1');
-  };
+  $('install-no').onclick = () => { slot.innerHTML = ''; localStorage.setItem(LS.hideInstall, '1'); };
+}
+
+function setupConnectivity() {
+  const update = () => { $('offline-bar').hidden = navigator.onLine; };
+  window.addEventListener('online', () => {
+    update();
+    if (!state.items.length) resetFeed();
+  });
+  window.addEventListener('offline', update);
+  update();
 }
 
 // ─────────────────────────────────────────────────────────────────
 //  INIT
 // ─────────────────────────────────────────────────────────────────
-async function init() {
+function init() {
   setTheme(state.theme);
+  if (state.view !== 'foryou' && state.view !== 'all' && !TOPIC[state.view]) state.view = 'foryou';
+  if (!['all', 'en', 'fr', 'ar'].includes(state.lang)) state.lang = 'all';
+  renderTopicMenu();
+  syncLangMenu();
+  updateSavedBadge();
 
-  // Online/offline
-  const updateOnline = () => {};
-  window.addEventListener('online',  updateOnline);
-  window.addEventListener('offline', updateOnline);
+  document.querySelectorAll('.nav-item').forEach(el => el.addEventListener('click', () => setTab(el.dataset.tab)));
+  $('theme-btn').addEventListener('click', () => setTheme(state.theme === 'dark' ? 'light' : 'dark'));
+  $('refresh-btn').addEventListener('click', () => resetFeed({ newOrder: true }));
+  $('end-refresh').addEventListener('click', () => resetFeed({ newOrder: true }));
+  $('saved-search').addEventListener('input', renderSaved);
+  $('export-btn').addEventListener('click', exportSaved);
 
-  // Nav
-  document.querySelectorAll('.nav-item').forEach(el => {
-    el.addEventListener('click', () => setTab(el.dataset.tab));
-  });
-
-  // Filter
-  // Language dropdown
-  document.getElementById('lang-btn').addEventListener('click', e => {
-    e.stopPropagation();
-    document.getElementById('lang-dropdown').classList.toggle('open');
-    document.getElementById('filter-dropdown').classList.remove('open');
-  });
-  document.querySelectorAll('[data-lang]').forEach(el => {
-    el.addEventListener('click', () => {
-      if (el.classList.contains('lang-soon')) return;
-      state.activeLang = el.dataset.lang;
-      document.querySelectorAll('[data-lang]').forEach(o => o.classList.remove('active'));
-      el.classList.add('active');
-      document.getElementById('lang-dropdown').classList.remove('open');
-      document.getElementById('lang-btn').classList.toggle('active', el.dataset.lang !== 'all');
-      // Filter locally — no new API call
-      if (state.tab === 'discover') renderDiscover();
-    });
-  });
-
-  // Category filter
-  document.getElementById('filter-btn').addEventListener('click', e => {
-    e.stopPropagation();
-    toggleFilterDropdown();
-    document.getElementById('lang-dropdown').classList.remove('open'); // close other
-  });
-  // Category filter — ONLY bind to buttons that have data-topic (not language buttons)
-  document.querySelectorAll('.filter-opt[data-topic]').forEach(el => {
-    el.addEventListener('click', () => setTopic(el.dataset.topic));
-  });
-  document.addEventListener('click', () => {
-    document.getElementById('filter-dropdown').classList.remove('open');
-    document.getElementById('lang-dropdown').classList.remove('open');
-  });
-
-  // Theme
-  document.getElementById('theme-btn').addEventListener('click', () => {
-    setTheme(state.theme === 'dark' ? 'light' : 'dark');
-  });
-
-  // Shuffle
-
-  // Show controls for discover tab
-  document.getElementById('filter-wrap').style.display = 'block';
-
-  // PWA
-  registerSW();
-  startKeepAlive();
+  setupMenus();
+  setupInterests();
+  setupCardActions();
   setupPullToRefresh();
+  setupInfiniteScroll();
+  setupConnectivity();
+  registerSW();
+
   window.addEventListener('beforeinstallprompt', e => {
     e.preventDefault();
-    if (!localStorage.getItem('curio_hide_install')) showInstallBanner(e);
+    if (!localStorage.getItem(LS.hideInstall)) showInstallBanner(e);
   });
 
-  // Restore from session first — no network call, no surprise refresh
-  // Content only changes when user explicitly pulls down
-  const loadingEl = document.getElementById('discover-loading');
-  try {
-    const saved = sessionStorage.getItem('curio_cards');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (parsed && parsed.length > 0) {
-        state.allCards = parsed;
-        state.cards    = parsed;
-        parsed.forEach(c => cardCache.set(c.id, c));
-        lastRefreshTime = Date.now(); // treat as freshly loaded
-        loadingEl.style.display = 'none';
-        renderDiscover();
-        return; // ← do not fetch — user must pull to refresh
-      }
-    }
-  } catch {}
-
-  // No session yet (first ever visit or tab was closed) — fetch fresh
-  try {
-    loadingEl.style.display = 'flex';
-    loadingEl.innerHTML = '<div class="spinner"></div><p>Gathering curiosities…</p>';
-    await loadContent();
-    lastRefreshTime = Date.now();
-    loadingEl.style.display = 'none';
-    renderDiscover();
-  } catch (err) {
-    loadingEl.innerHTML = '<div class="spinner"></div><p>Server waking up… <small>(~30s)</small></p>';
-    setTimeout(async () => {
-      try {
-        await loadContent();
-        lastRefreshTime = Date.now();
-        loadingEl.style.display = 'none';
-        renderDiscover();
-      } catch {
-        loadingEl.innerHTML = '<p class="empty-state">Could not connect. Check your connection and reload.</p>';
-      }
-    }, 35000);
-  }
+  if (!state.interests) openInterests();
+  if (!restoreSession()) resetFeed();
 }
-
-// ─────────────────────────────────────────────────────────────────
-//  GLOBALS
-// ─────────────────────────────────────────────────────────────────
-window.toggleSave  = toggleSave;
-window.copyLink    = copyLink;
-window.removeSaved = removeSaved;
 
 document.addEventListener('DOMContentLoaded', init);
